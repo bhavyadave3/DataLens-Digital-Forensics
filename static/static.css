@@ -1140,3 +1140,40 @@ select.form-control[multiple] { min-height: 120px; }
 #page-custody .report-panel {
     padding-bottom: 26px !important;
 }
+
+/* ==========================================================
+   AI ANALYSIS — CASE SELECTOR TOOLBAR ONLY
+   ========================================================== */
+
+#page-analysis > .case-toolbar {
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) auto !important;
+  align-items: end !important;
+  gap: 18px !important;
+}
+
+#page-analysis > .case-toolbar > .toolbar-field {
+  width: 100%;
+  min-width: 0;
+}
+
+#page-analysis > .case-toolbar > .toolbar-actions {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 14px !important;
+  flex-wrap: nowrap !important;
+  min-width: max-content;
+}
+
+@media (max-width: 820px) {
+  #page-analysis > .case-toolbar {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  #page-analysis > .case-toolbar > .toolbar-actions {
+    justify-content: flex-start !important;
+    flex-wrap: wrap !important;
+    min-width: 0;
+  }
+}
