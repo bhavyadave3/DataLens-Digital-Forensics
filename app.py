@@ -27,6 +27,14 @@ import evidence_manager as em
 import forensics
 import recovery
 
+try:
+    import drive_storage
+except Exception as _drive_import_error:
+    drive_storage = None
+    DRIVE_IMPORT_ERROR = str(_drive_import_error)
+else:
+    DRIVE_IMPORT_ERROR = None
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(getattr(em, "DATA_DIR", BASE_DIR / "datalens_data")).resolve()
 RECOVERY_UPLOAD_DIR = DATA_DIR / "recovery_source_uploads"
@@ -57,6 +65,10 @@ FRONTEND_FILES = {
     "/static/static.css": (
         [BASE_DIR / "static" / "static.css", BASE_DIR / "static.css"],
         "text/css; charset=utf-8",
+    ),
+    "/static/datalens-fingerprint.png": (
+        [BASE_DIR / "static" / "datalens-fingerprint.png"],
+        "image/png",
     ),
     "/javascript.js": (
         [BASE_DIR / "javascript.js", BASE_DIR / "static" / "javascript.js"],
@@ -272,6 +284,131 @@ def _dashboard_payload(user: dict):
             "role": user["role"],
         },
     }
+
+
+def _drive_upload_evidence(evidence_id: str, actor: str) -> dict:
+    """Upload one already-registered local evidence file; never remove the local copy."""
+    if drive_storage is None:
+        return {"status": "failed", "error": DRIVE_IMPORT_ERROR or "Drive module unavailable."}
+
+    evidence = em.get_evidence_item(evidence_id)
+    if not evidence:
+        return {"status": "failed", "error": "Evidence record not found locally."}
+
+    local_path = Path(evidence.get("stored_path") or "").expanduser()
+    if not local_path.is_file():
+        return {"status": "failed", "error": "Local evidence file is missing; nothing was uploaded."}
+
+    try:
+        upload = drive_storage.upload_file(
+            local_path,
+            folder="evidence",
+            remote_name=f"{evidence_id}__{local_path.name}",
+            description=(
+                f"DataLens evidence | Case: {evidence.get('case_id', '')} | "
+                f"Evidence ID: {evidence_id}"
+            ),
+        )
+        # Record the cloud copy in the existing hash-linked custody chain.
+        em.add_custody_event(
+            case_id=evidence["case_id"],
+            evidence_id=evidence_id,
+            actor=actor,
+            action="EVIDENCE_CLOUD_UPLOAD",
+            details={
+                "provider": "Google Drive",
+                "drive_file_id": upload.get("id"),
+                "drive_file_name": upload.get("name"),
+                "drive_sha256": upload.get("sha256"),
+                "size_bytes": upload.get("size_bytes"),
+                "verified_by_local_sha256": (
+                    upload.get("sha256") == evidence.get("sha256")
+                ),
+            },
+        )
+        custody_upload = _drive_upload_custody_snapshot(
+            evidence["case_id"], actor
+        )
+        return {
+            "status": "uploaded",
+            "file": upload,
+            "custody_snapshot": custody_upload,
+        }
+    except Exception as exc:
+        # Cloud failure must not undo or delete the successful local acquisition.
+        try:
+            em.add_custody_event(
+                case_id=evidence["case_id"],
+                evidence_id=evidence_id,
+                actor=actor,
+                action="EVIDENCE_CLOUD_UPLOAD_FAILED",
+                details={"provider": "Google Drive", "error": str(exc)[:500]},
+            )
+            _drive_upload_custody_snapshot(evidence["case_id"], actor)
+        except Exception:
+            pass
+        return {"status": "failed", "error": str(exc)}
+
+
+def _drive_upload_custody_snapshot(case_id: str, actor: str) -> dict:
+    """Upload a JSON snapshot of the local custody chain for this case."""
+    if drive_storage is None:
+        raise RuntimeError(DRIVE_IMPORT_ERROR or "Drive module unavailable.")
+
+    case = em.get_case(case_id)
+    if not case:
+        raise ValueError(f"Case not found: {case_id}")
+
+    events = em.get_custody(case_id)
+    latest_event = events[-1] if events else {}
+    event_key = str(latest_event.get("event_id") or len(events) or "empty")
+    payload = {
+        "provider": "DataLens",
+        "record_type": "chain_of_custody_snapshot",
+        "case": case,
+        "evidence": em.get_evidence(case_id),
+        "events": events,
+        "integrity": em.verify_custody_log(case_id),
+        "exported_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "exported_by": actor,
+    }
+    safe_case_id = "".join(ch for ch in str(case_id) if ch.isalnum() or ch in "-_")
+    safe_event_key = "".join(ch for ch in event_key if ch.isalnum() or ch in "-_")
+    return drive_storage.upload_json(
+        payload,
+        folder="custody",
+        remote_name=f"{safe_case_id}_custody_{safe_event_key}.json",
+        description=f"DataLens Chain of Custody snapshot for case {case_id}",
+    )
+
+
+def _drive_upload_report(report_path: Path, case_id: str, actor: str) -> dict:
+    """Upload a locally generated PDF and a fresh custody snapshot to Drive."""
+    if drive_storage is None:
+        return {"status": "failed", "error": DRIVE_IMPORT_ERROR or "Drive module unavailable."}
+    try:
+        pdf_upload = drive_storage.upload_file(
+            report_path,
+            folder="custody",
+            remote_name=report_path.name,
+            description=f"DataLens generated PDF report | Case: {case_id}",
+        )
+        custody_upload = _drive_upload_custody_snapshot(case_id, actor)
+        return {
+            "status": "uploaded",
+            "pdf": pdf_upload,
+            "custody_snapshot": custody_upload,
+        }
+    except Exception as exc:
+        return {"status": "failed", "error": str(exc)}
+
+
+def _drive_upload_status_message(result: dict) -> str:
+    if result.get("status") == "uploaded":
+        return "Uploaded to Google Drive."
+    return "Local save succeeded; Google Drive upload failed: " + str(
+        result.get("error") or "Unknown Drive error."
+    )
 
 
 class DataLensHandler(BaseHTTPRequestHandler):
@@ -672,8 +809,20 @@ class DataLensHandler(BaseHTTPRequestHandler):
                 )
 
                 created = em.get_case(created["case_id"])
+                try:
+                    case_drive = _drive_upload_custody_snapshot(
+                        created["case_id"], actor
+                    )
+                    case_drive_status = "uploaded"
+                except Exception as drive_exc:
+                    case_drive = {"error": str(drive_exc)}
+                    case_drive_status = "failed"
 
-                self._send_json(201, {"case": created})
+                self._send_json(201, {
+                    "case": created,
+                    "drive_case_status": case_drive_status,
+                    "drive_case": case_drive,
+                })
 
             elif path == "/api/acquire/upload":
                 case_id = str(payload.get("case_id", "")).strip()
@@ -706,11 +855,15 @@ class DataLensHandler(BaseHTTPRequestHandler):
                             case_id,
                             actor,
                         )
-
+                        drive_result = _drive_upload_evidence(
+                            str(record.get("evidence_id", "")), actor
+                        )
                         results.append({
                             "file_name": upload.name,
                             "ok": True,
                             "record": record,
+                            "drive": drive_result,
+                            "drive_message": _drive_upload_status_message(drive_result),
                         })
 
                     except Exception as exc:
@@ -796,6 +949,16 @@ class DataLensHandler(BaseHTTPRequestHandler):
                     case_id,
                     actor,
                 )
+                for acquired in result.get("results", []):
+                    evidence_id = str(acquired.get("Evidence ID", "")).strip()
+                    if evidence_id and evidence_id != "-":
+                        drive_result = _drive_upload_evidence(evidence_id, actor)
+                        acquired["Drive Status"] = drive_result.get("status", "failed")
+                        acquired["Drive Message"] = _drive_upload_status_message(drive_result)
+                        if drive_result.get("file"):
+                            acquired["Drive File ID"] = drive_result["file"].get("id")
+                    else:
+                        acquired["Drive Status"] = "not_uploaded"
 
                 self._send_json(200, result)
 
@@ -809,8 +972,16 @@ class DataLensHandler(BaseHTTPRequestHandler):
 
                     outcome = em.verify_custody_log(case_id)
                     verified = _verification_passed(outcome)
+                    try:
+                        custody_drive = _drive_upload_custody_snapshot(case_id, actor)
+                        drive_status = "uploaded"
+                    except Exception as drive_exc:
+                        custody_drive = {"error": str(drive_exc)}
+                        drive_status = "failed"
 
                     self._send_json(200, {
+                        "drive_custody_status": drive_status,
+                        "drive_custody": custody_drive,
                         "verified": verified,
                         "valid": verified,
                         "integrity_ok": verified,
@@ -841,8 +1012,18 @@ class DataLensHandler(BaseHTTPRequestHandler):
 
                 outcome = em.verify_evidence(evidence_id, actor)
                 verified = _verification_passed(outcome)
+                try:
+                    custody_drive = _drive_upload_custody_snapshot(
+                        evidence["case_id"], actor
+                    )
+                    drive_status = "uploaded"
+                except Exception as drive_exc:
+                    custody_drive = {"error": str(drive_exc)}
+                    drive_status = "failed"
 
                 self._send_json(200, {
+                    "drive_custody_status": drive_status,
+                    "drive_custody": custody_drive,
                     "verified": verified,
                     "valid": verified,
                     "integrity_ok": verified,
@@ -861,9 +1042,17 @@ class DataLensHandler(BaseHTTPRequestHandler):
                     return
 
                 result = forensics.analyze_case_ai(case_id, actor)
+                try:
+                    custody_drive = _drive_upload_custody_snapshot(case_id, actor)
+                    drive_status = "uploaded"
+                except Exception as drive_exc:
+                    custody_drive = {"error": str(drive_exc)}
+                    drive_status = "failed"
 
                 self._send_json(200, {
                     "analysis": result,
+                    "drive_custody_status": drive_status,
+                    "drive_custody": custody_drive,
                     "message": "Analysis completed. Refreshing saved results now.",
                 })
 
@@ -1091,8 +1280,11 @@ class DataLensHandler(BaseHTTPRequestHandler):
                 report_path = Path(
                     em.generate_pdf_report(case_id, actor)
                 ).resolve()
+                drive_result = _drive_upload_report(report_path, case_id, actor)
 
                 self._send_json(200, {
+                    "drive": drive_result,
+                    "drive_message": _drive_upload_status_message(drive_result),
                     "filename": report_path.name,
                     "download_url": (
                         "/api/download?kind=case&case_id="
@@ -1122,8 +1314,13 @@ class DataLensHandler(BaseHTTPRequestHandler):
                         actor,
                     )
                 ).resolve()
+                drive_result = _drive_upload_report(
+                    report_path, evidence["case_id"], actor
+                )
 
                 self._send_json(200, {
+                    "drive": drive_result,
+                    "drive_message": _drive_upload_status_message(drive_result),
                     "filename": report_path.name,
                     "download_url": (
                         "/api/download?kind=evidence&evidence_id="

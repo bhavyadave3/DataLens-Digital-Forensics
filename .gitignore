@@ -21,3 +21,6 @@ reports/
 Thumbs.db
 app_backup.py
 forensics_before_ml_fix.py.py
+
+# Google OAuth credentials and local access tokens
+secrets/
